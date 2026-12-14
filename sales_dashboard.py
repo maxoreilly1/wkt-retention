@@ -1,8 +1,13 @@
 """
 WKT Sales Dashboard
 -------------------
-Fills the "Sales Dashboard" tab of the WKT Demand Database with, per rep per day:
-    Dials | Bookings | Revenue booked (inc GST)
+Fills the "Sales Dashboard" tab of the WKT Demand Database with:
+    DAILY and MONTHLY per rep: Dials | Answered | Bookings | Cancelled | Net bookings |
+        Revenue booked | Net revenue | Close rate (net bookings / answered calls)
+    BOOKING LOG: every booking, Booked or Cancelled
+    OUTBOUND CLOSER BONUS: monthly net revenue vs BONUS_TIERS, outbound reps only
+    RECORDS: best month ever by net revenue, outbound and inbound separate
+    UPSELL LOG
 
 Data sources
   - ServiceM8  -> bookings + revenue
@@ -25,6 +30,8 @@ First run:  ~/venv/bin/python sales_dashboard.py --seed
             (marks every job ALREADY booked as "seen", so history isn't
              counted as new bookings. Run this once only.)
 Every run:  ~/venv/bin/python sales_dashboard.py
+Calls:      ~/venv/bin/python sales_dashboard.py --backfill-calls 30
+            (fills Dials + Answered for the last 30 days; run once after updating)
 Check GST:  ~/venv/bin/python sales_dashboard.py --check-job 12345
             (prints what the script reads as the total for job #12345, so
              you can compare with the Billing tab in ServiceM8)
@@ -33,6 +40,7 @@ Check GST:  ~/venv/bin/python sales_dashboard.py --check-job 12345
 import argparse
 import base64
 import json
+import re
 import os
 import sys
 from collections import defaultdict
@@ -70,10 +78,20 @@ DASHBOARD_TAB = "Sales Dashboard"
 
 # Phone reps: name -> ServiceM8 staff UUID + their name exactly as RingCentral shows it.
 # Add new reps here.
+# role: "outbound" (return customers + no-answer leads) or "inbound" (new enquiries).
 REPS = {
-    "Nathan Jensen": {"sm8_uuid": "6167d436-2284-446b-bf6d-223e48de1b7a", "rc_name": "Nathan Jensen"},
-    "Jesse Lal":     {"sm8_uuid": "01a20635-d7df-785b-93ba-5aa6078d558b", "rc_name": "Jesse Lal"},
+    "Nathan Jensen": {"sm8_uuid": "6167d436-2284-446b-bf6d-223e48de1b7a", "rc_name": "Nathan Jensen",
+                      "role": "inbound"},
+    "Jesse Lal":     {"sm8_uuid": "01a20635-d7df-785b-93ba-5aa6078d558b", "rc_name": "Jesse Lal",
+                      "role": "outbound"},
 }
+
+# Outbound closer bonus: (net revenue booked in the month inc GST, bonus that month)
+BONUS_TIERS = [(80000, 1000), (91000, 2000), (102000, 3000), (113000, 4000), (124000, 5000)]
+
+# A call counts as "answered" when RingCentral says it connected AND it lasted at least this
+# many seconds (filters out quick voicemail pick-ups and hang-ups).
+ANSWERED_MIN_SECONDS = 30
 
 # Show bookings made by people NOT in REPS (office, techs) as "Other: <name>"?
 INCLUDE_OTHER_STAFF = False
@@ -83,6 +101,15 @@ FIXUP_KEYWORDS = ["fixup", "fix up", "fix-up"]
 
 # If --check-job shows ServiceM8's total is EX GST, set this to True
 TOTAL_IS_EX_GST = False
+
+# Bookings made in the last N days are re-checked every run for cancellations
+CANCEL_CHECK_DAYS = 30
+
+# Upsell notes: a ServiceM8 job note that STARTS with "UPSELL", e.g.
+#   UPSELL: rodents $199
+#   upsell - combo instead of pest only $230
+# The first $ amount in the note is the upsell value.
+UPSELL_PREFIX = "upsell"
 
 # How many past days of dials to refresh each run
 DIAL_DAYS_TO_REFRESH = 3
@@ -151,10 +178,12 @@ def rc_get(token, path, params=None):
 
 
 def rc_outbound_calls_by_name(token, day_from, day_to):
-    """Outbound voice calls per caller name per local date, from the account call log."""
+    """Outbound voice calls per caller name per local date, from the account call log.
+    Returns (dials, answered), each {name: {date: count}}."""
     start = datetime.combine(day_from, datetime.min.time(), BRISBANE)
     end = datetime.combine(day_to + timedelta(days=1), datetime.min.time(), BRISBANE)
     counts, page = defaultdict(lambda: defaultdict(int)), 1
+    answered = defaultdict(lambda: defaultdict(int))
     while True:
         d = rc_get(token, "/restapi/v1.0/account/~/call-log", {
             "direction": "Outbound", "type": "Voice", "view": "Simple",
@@ -164,9 +193,13 @@ def rc_outbound_calls_by_name(token, day_from, day_to):
         for c in d.get("records", []):
             name = (c.get("from") or {}).get("name") or ""
             t = datetime.fromisoformat(c["startTime"].replace("Z", "+00:00"))
-            counts[name][t.astimezone(BRISBANE).date().isoformat()] += 1
+            day = t.astimezone(BRISBANE).date().isoformat()
+            counts[name][day] += 1
+            if (c.get("result") or "").lower() in ("call connected", "accepted") \
+                    and int(c.get("duration") or 0) >= ANSWERED_MIN_SECONDS:
+                answered[name][day] += 1
         if not d.get("navigation", {}).get("nextPage"):
-            return counts
+            return counts, answered
         page += 1
 
 
@@ -238,6 +271,8 @@ def collect_new_bookings(state, staff_names):
             "time": a["edit_date"][11:16],
             "rep": rep,
             "job_no": job.get("generated_job_id", ""),
+            "job_uuid": job_uuid,
+            "cancelled": False,
             "booked_for": (a.get("start_date") or "")[:16],
             "revenue": job_total_inc_gst(job),
         })
@@ -246,18 +281,99 @@ def collect_new_bookings(state, staff_names):
     return added
 
 
-def collect_dials(state):
+def is_cancelled(job):
+    """Cancelled = job marked Unsuccessful, or deleted."""
+    return job.get("status") == "Unsuccessful" or str(job.get("active", "1")) == "0"
+
+
+def check_cancellations(state):
+    """Re-check recent bookings. A booking that's cancelled later shows as Cancelled."""
+    cutoff = (datetime.now(BRISBANE).date() - timedelta(days=CANCEL_CHECK_DAYS)).isoformat()
+    changed = 0
+    for b in state["bookings"]:
+        if b["date"] < cutoff:
+            continue
+        try:
+            if not b.get("job_uuid"):  # older log entries only stored the job number
+                found = sm8_get("job.json", {"$filter": f"generated_job_id eq '{b['job_no']}'"})
+                if not found:
+                    continue
+                b["job_uuid"] = found[0]["uuid"]
+            now = is_cancelled(sm8_job(b["job_uuid"]))
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                now = True  # job deleted
+            else:
+                raise
+        if now != b.get("cancelled", False):
+            b["cancelled"] = now
+            changed += 1
+    return changed
+
+
+def collect_upsells(state):
+    """Find new job notes starting with UPSELL written by a tracked rep."""
+    state.setdefault("upsells", [])
+    seen = set(state.setdefault("seen_notes", []))
+    since = (datetime.strptime(state["last_run"], "%Y-%m-%d %H:%M:%S")
+             - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+    rep_by_uuid = {v["sm8_uuid"]: k for k, v in REPS.items()}
+    added = 0
+    for n in sm8_get("note.json", {"$filter": f"edit_date gt '{since}'"}):
+        text = (n.get("note") or "").strip()
+        if (n["uuid"] in seen or str(n.get("active", "1")) != "1"
+                or not text.lower().startswith(UPSELL_PREFIX)
+                or (n.get("related_object") or "").lower() != "job"):
+            continue
+        rep = rep_by_uuid.get(n.get("edit_by_staff_uuid") or "")
+        if rep is None:
+            continue
+        seen.add(n["uuid"])
+        m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", text)
+        amount = float(m.group(1).replace(",", "")) if m else 0.0
+        job_no = ""
+        try:
+            job_no = sm8_job(n["related_object_uuid"]).get("generated_job_id", "")
+        except requests.HTTPError:
+            pass
+        when = n.get("create_date") or n.get("edit_date") or ""
+        what = re.sub(r"^\s*upsell\s*[:\-]?\s*", "", text, flags=re.I)[:120]
+        state["upsells"].append({"date": when[:10], "rep": rep, "job_no": job_no,
+                                 "what": what, "amount": amount})
+        added += 1
+    state["seen_notes"] = sorted(seen)
+    return added
+
+
+def collect_dials(state, days=DIAL_DAYS_TO_REFRESH):
     if not REPS:
         return
     token = rc_token()
     today = datetime.now(BRISBANE).date()
-    day_from = today - timedelta(days=DIAL_DAYS_TO_REFRESH - 1)
-    counts = rc_outbound_calls_by_name(token, day_from, today)
+    day_from = today - timedelta(days=days - 1)
+    counts, answered = rc_outbound_calls_by_name(token, day_from, today)
+    state.setdefault("answered", {})
     for rep, cfg in REPS.items():
-        by_day = counts.get(cfg.get("rc_name", rep), {})
-        for i in range(DIAL_DAYS_TO_REFRESH):
+        name = cfg.get("rc_name", rep)
+        for i in range(days):
             d = (day_from + timedelta(days=i)).isoformat()
-            state["dials"].setdefault(d, {})[rep] = by_day.get(d, 0)
+            state["dials"].setdefault(d, {})[rep] = counts.get(name, {}).get(d, 0)
+            state["answered"].setdefault(d, {})[rep] = answered.get(name, {}).get(d, 0)
+
+
+def pct(n, d):
+    return f"{n / d:.1%}" if d else ""
+
+
+def bonus_for(net):
+    return max([b for t, b in BONUS_TIERS if net >= t], default=0)
+
+
+def next_tier(net):
+    for t, b in BONUS_TIERS:
+        if net < t:
+            return t, b
+    return None, None
 
 
 def write_sheet(state):
@@ -265,57 +381,101 @@ def write_sheet(state):
         GOOGLE_SA_FILE, scopes=["https://www.googleapis.com/auth/spreadsheets"])
     sh = gspread.authorize(creds).open_by_key(DASHBOARD_SHEET_ID)
 
-    # ---- totals per (date, rep)
-    rows = defaultdict(lambda: {"dials": 0, "bookings": 0, "revenue": 0.0})
+    blank = lambda: {"dials": 0, "answered": 0, "bookings": 0, "cancelled": 0,
+                     "revenue": 0.0, "net_revenue": 0.0}
+    keys = list(blank())
+    rows = defaultdict(blank)
     for d, reps in state["dials"].items():
         for rep, n in reps.items():
             rows[(d, rep)]["dials"] = n
+    for d, reps in state.get("answered", {}).items():
+        for rep, n in reps.items():
+            rows[(d, rep)]["answered"] = n
     for b in state["bookings"]:
-        rows[(b["date"], b["rep"])]["bookings"] += 1
-        rows[(b["date"], b["rep"])]["revenue"] += b["revenue"]
+        r = rows[(b["date"], b["rep"])]
+        r["bookings"] += 1
+        r["revenue"] += b["revenue"]
+        if b.get("cancelled"):
+            r["cancelled"] += 1
+        else:
+            r["net_revenue"] += b["revenue"]
 
-    daily = [["Date", "Rep", "Dials", "Bookings", "Revenue booked (inc GST)"]]
-    for (d, rep) in sorted(rows, key=lambda k: (k[0], k[1]), reverse=True):
-        r = rows[(d, rep)]
-        daily.append([d, rep, r["dials"], r["bookings"], round(r["revenue"], 2)])
+    head = ["Rep", "Dials", "Answered", "Bookings", "Cancelled", "Net bookings",
+            "Revenue booked", "Net revenue", "Close rate"]
 
-    # ---- weekly (Mon-Sun)
-    wk = defaultdict(lambda: {"dials": 0, "bookings": 0, "revenue": 0.0, "days": set()})
+    def line(first, rep, r):
+        net = r["bookings"] - r["cancelled"]
+        return [first, rep, r["dials"], r["answered"], r["bookings"], r["cancelled"], net,
+                round(r["revenue"], 2), round(r["net_revenue"], 2), pct(net, r["answered"])]
+
+    daily = [["Date"] + head]
+    for (d, rep) in sorted(rows, reverse=True):
+        daily.append(line(d, rep, rows[(d, rep)]))
+
+    mo = defaultdict(blank)
     for (d, rep), r in rows.items():
-        dt = datetime.strptime(d, "%Y-%m-%d").date()
-        monday = (dt - timedelta(days=dt.weekday())).isoformat()
-        w = wk[(monday, rep)]
-        w["dials"] += r["dials"]; w["bookings"] += r["bookings"]; w["revenue"] += r["revenue"]
-        if r["dials"] or r["bookings"]:
-            w["days"].add(d)
-    weekly = [["Week starting (Mon)", "Rep", "Days worked", "Dials", "Bookings",
-               "Revenue booked (inc GST)", "Dials per day", "Bookings per day",
-               "Revenue per day"]]
-    for (m, rep) in sorted(wk, key=lambda k: (k[0], k[1]), reverse=True):
-        w = wk[(m, rep)]
-        n = len(w["days"]) or 1
-        weekly.append([m, rep, len(w["days"]), w["dials"], w["bookings"],
-                       round(w["revenue"], 2), round(w["dials"] / n, 1),
-                       round(w["bookings"] / n, 1), round(w["revenue"] / n, 2)])
+        m = mo[(d[:7], rep)]
+        for k in keys:
+            m[k] += r[k]
+    monthly = [["Month"] + head]
+    for (m, rep) in sorted(mo, reverse=True):
+        monthly.append(line(m, rep, mo[(m, rep)]))
 
-    # ---- booking log (so any number can be checked against ServiceM8)
-    log = [["Date booked", "Time", "Rep", "Job #", "Booked for", "Revenue (inc GST)"]]
+    log = [["Date booked", "Time", "Rep", "Job #", "Booked for", "Revenue", "Status"]]
     for b in sorted(state["bookings"], key=lambda b: (b["date"], b["time"]), reverse=True):
-        log.append([b["date"], b["time"], b["rep"], b["job_no"], b["booked_for"], b["revenue"]])
+        log.append([b["date"], b["time"], b["rep"], b["job_no"], b["booked_for"], b["revenue"],
+                    "Cancelled" if b.get("cancelled") else "Booked"])
 
-    updated = datetime.now(BRISBANE).strftime("%d %b %Y %I:%M %p")
+    # Outbound closer bonus, per month, on net revenue
+    this_month = datetime.now(BRISBANE).strftime("%Y-%m")
+    outbound = [r for r, c in REPS.items() if c.get("role") == "outbound"]
+    kpi = [["Month", "Rep", "Net revenue", "Bonus", "Next target", "Still to book"]]
+    for (m, rep) in sorted(mo, reverse=True):
+        if rep not in outbound:
+            continue
+        net = round(mo[(m, rep)]["net_revenue"], 2)
+        t, b = next_tier(net)
+        live = m == this_month and t is not None
+        kpi.append([m, rep, net, bonus_for(net),
+                    f"${t:,} for ${b:,}" if live else "", round(t - net, 2) if live else ""])
+    kpi += [[""], ["Booked in month", "Bonus"]] + [[f"${t:,}+", b] for t, b in BONUS_TIERS]
+
+    # Records: best month ever by net revenue, outbound and inbound kept separate
+    rec = [["Type", "Rep", "Month", "Net revenue", "This month so far"]]
+    for role in ("outbound", "inbound"):
+        team = [r for r, c in REPS.items() if c.get("role") == role]
+        cands = [(mo[k]["net_revenue"], k[0], k[1]) for k in mo if k[1] in team]
+        if not cands:
+            continue
+        best, m, rep = max(cands)
+        so_far = sum(mo[(this_month, r)]["net_revenue"] for r in team if (this_month, r) in mo)
+        rec.append([role.title(), rep, m, round(best, 2), round(so_far, 2)])
+
+    ups = [["Date", "Rep", "Job #", "What", "Amount"]]
+    for u in sorted(state.get("upsells", []), key=lambda u: u["date"], reverse=True):
+        ups.append([u["date"], u["rep"], u["job_no"], u["what"], u["amount"]])
+
+    # layout: tables side by side, one blank column between each
+    tables = [("DAILY", daily), ("MONTHLY", monthly), ("BOOKING LOG", log),
+              ("OUTBOUND CLOSER BONUS", kpi), ("RECORDS (best month ever)", rec),
+              ("UPSELL LOG", ups)]
     ws = sh.worksheet(DASHBOARD_TAB)
-    # clear old data under the headers (rows 4+), keep rows 1-3
-    ws.batch_clear(["A4:E", "G4:O", "Q4:V"])
-    ws.update(values=[[f"SALES DASHBOARD (filled in automatically every hour, do not edit). Last updated: {updated}"]],
-              range_name="A1")
-    # headers live in row 3; data starts row 4
-    updates = []
-    for col, data in (("A", daily), ("G", weekly), ("Q", log)):
-        if len(data) > 1:
-            updates.append({"range": f"{col}4", "values": data[1:]})
-    if updates:
-        ws.batch_update(updates, value_input_option="USER_ENTERED")
+    total_cols = sum(max(len(x) for x in t) + 1 for _, t in tables)
+    if ws.col_count < total_cols:
+        ws.resize(cols=total_cols)
+    last = gspread.utils.rowcol_to_a1(1, ws.col_count)[:-1]
+    ws.batch_clear([f"A2:{last}"])
+    updated = datetime.now(BRISBANE).strftime("%d %b %Y %I:%M %p")
+    updates = [{"range": "A1", "values": [[
+        f"SALES DASHBOARD (filled in automatically every hour, do not edit). Last updated: {updated}. "
+        f"Close rate = net bookings / answered calls (connected, {ANSWERED_MIN_SECONDS}s+)."]]}]
+    col = 1
+    for title, data in tables:
+        a1 = gspread.utils.rowcol_to_a1(2, col)
+        updates.append({"range": a1, "values": [[title]] + data})
+        col += max(len(x) for x in data) + 1
+    ws.batch_update(updates, value_input_option="USER_ENTERED")
+    ws.format("A2:ZZ3", {"textFormat": {"bold": True}})
 
 
 def check_job(job_no):
@@ -334,6 +494,8 @@ def main():
     p.add_argument("--seed", action="store_true")
     p.add_argument("--check-job")
     p.add_argument("--list-staff", action="store_true")
+    p.add_argument("--backfill-calls", type=int, metavar="DAYS",
+                   help="refresh dials + answered calls for the last N days, then update the sheet")
     args = p.parse_args()
     if args.list_staff:
         for uuid, name in sorted(sm8_staff_names().items(), key=lambda x: x[1]):
@@ -347,13 +509,20 @@ def main():
     state = load_state()
     if not state:
         sys.exit("Run once with --seed first.")
+    if args.backfill_calls:
+        collect_dials(state, args.backfill_calls)
+        save_state(state)
+        write_sheet(state)
+        return print(f"Refreshed calls for the last {args.backfill_calls} days.")
     run_started = datetime.now(BRISBANE).strftime("%Y-%m-%d %H:%M:%S")
     added = collect_new_bookings(state, sm8_staff_names())
+    cancelled = check_cancellations(state)
+    upsells = collect_upsells(state)
     collect_dials(state)
     state["last_run"] = run_started
     save_state(state)
     write_sheet(state)
-    print(f"Done. {added} new booking(s).")
+    print(f"Done. {added} new booking(s), {cancelled} status change(s), {upsells} new upsell(s).")
 
 
 if __name__ == "__main__":
