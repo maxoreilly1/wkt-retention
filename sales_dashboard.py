@@ -86,7 +86,7 @@ REPS = {
 }
 
 # Outbound closer bonus: (net revenue booked in the month inc GST, bonus that month)
-BONUS_TIERS = [(80000, 1000), (91000, 2000), (102000, 3000), (113000, 4000), (124000, 5000)]
+BONUS_TIERS = [(70000, 500), (80000, 1000), (91000, 2000), (102000, 3000), (113000, 4000), (124000, 5000)]
 
 # A call counts as "answered" when RingCentral says it connected AND it lasted at least this
 # many seconds (filters out quick voicemail pick-ups and hang-ups).
