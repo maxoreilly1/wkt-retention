@@ -401,12 +401,12 @@ def write_sheet(state):
             r["net_revenue"] += b["revenue"]
 
     head = ["Rep", "Dials", "Answered", "Bookings", "Cancelled", "Net bookings",
-            "Revenue booked", "Net revenue", "Close rate"]
+            "Revenue booked", "Net revenue"]
 
     def line(first, rep, r):
         net = r["bookings"] - r["cancelled"]
         return [first, rep, r["dials"], r["answered"], r["bookings"], r["cancelled"], net,
-                round(r["revenue"], 2), round(r["net_revenue"], 2), pct(net, r["answered"])]
+                round(r["revenue"], 2), round(r["net_revenue"], 2)]
 
     daily = [["Date"] + head]
     for (d, rep) in sorted(rows, reverse=True):
@@ -468,14 +468,25 @@ def write_sheet(state):
     updated = datetime.now(BRISBANE).strftime("%d %b %Y %I:%M %p")
     updates = [{"range": "A1", "values": [[
         f"SALES DASHBOARD (filled in automatically every hour, do not edit). Last updated: {updated}. "
-        f"Close rate = net bookings / answered calls (connected, {ANSWERED_MIN_SECONDS}s+)."]]}]
-    col = 1
+        f"Answered = connected calls of {ANSWERED_MIN_SECONDS}s+."]]}]
+    # number formats per table: (offset from table's first column, format)
+    COUNT = {"type": "NUMBER", "pattern": "#,##0"}
+    MONEY = {"type": "CURRENCY", "pattern": "$#,##0.00"}
+    fmts = {"DAILY": [(2, 6, COUNT), (7, 8, MONEY)], "MONTHLY": [(2, 6, COUNT), (7, 8, MONEY)],
+            "BOOKING LOG": [(5, 5, MONEY)], "OUTBOUND CLOSER BONUS": [(2, 3, MONEY), (5, 5, MONEY)],
+            "RECORDS (best month ever)": [(3, 4, MONEY)], "UPSELL LOG": [(4, 4, MONEY)]}
+    col, formats = 1, []
     for title, data in tables:
         a1 = gspread.utils.rowcol_to_a1(2, col)
         updates.append({"range": a1, "values": [[title]] + data})
+        for lo, hi, f in (fmts.get(title, []) if len(data) > 1 else []):
+            rng = (gspread.utils.rowcol_to_a1(4, col + lo) + ":"
+                   + gspread.utils.rowcol_to_a1(len(data) + 2, col + hi))
+            formats.append({"range": rng, "format": {"numberFormat": f}})
         col += max(len(x) for x in data) + 1
     ws.batch_update(updates, value_input_option="USER_ENTERED")
-    ws.format("A2:ZZ3", {"textFormat": {"bold": True}})
+    formats.append({"range": "A2:ZZ3", "format": {"textFormat": {"bold": True}}})
+    ws.batch_format(formats)
 
 
 def check_job(job_no):
