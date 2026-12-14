@@ -124,11 +124,16 @@ SM8 = "https://api.servicem8.com/api_1.0"
 
 
 def sm8_get(path, params=None):
-    r = requests.get(f"{SM8}/{path}", params=params or {},
-                     headers={"X-Api-Key": SM8_API_KEY, "Accept": "application/json"},
-                     timeout=120)
-    r.raise_for_status()
-    return r.json()
+    import time
+    for attempt in range(6):
+        r = requests.get(f"{SM8}/{path}", params=params or {},
+                         headers={"X-Api-Key": SM8_API_KEY, "Accept": "application/json"},
+                         timeout=120)
+        if r.status_code == 429 and attempt < 5:   # rate limited: wait and try again
+            time.sleep(int(r.headers.get("Retry-After") or 0) or 10 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        return r.json()
 
 
 def sm8_staff_names():
@@ -287,27 +292,27 @@ def is_cancelled(job):
 
 
 def check_cancellations(state):
-    """Re-check recent bookings. A booking that's cancelled later shows as Cancelled."""
-    cutoff = (datetime.now(BRISBANE).date() - timedelta(days=CANCEL_CHECK_DAYS)).isoformat()
+    """One bulk call: every job edited since the last run (or the last CANCEL_CHECK_DAYS on the
+    first run). Any of our bookings in that list gets its Booked/Cancelled status refreshed."""
+    if state.get("cancel_synced"):
+        since = (datetime.strptime(state["last_run"], "%Y-%m-%d %H:%M:%S")
+                 - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        since = (datetime.now(BRISBANE) - timedelta(days=CANCEL_CHECK_DAYS)).strftime("%Y-%m-%d 00:00:00")
+    jobs = sm8_get("job.json", {"$filter": f"edit_date gt '{since}'"})
+    by_uuid = {j["uuid"]: j for j in jobs}
+    by_no = {str(j.get("generated_job_id")): j for j in jobs}
     changed = 0
     for b in state["bookings"]:
-        if b["date"] < cutoff:
+        j = by_uuid.get(b.get("job_uuid")) or by_no.get(str(b.get("job_no")))
+        if not j:
             continue
-        try:
-            if not b.get("job_uuid"):  # older log entries only stored the job number
-                found = sm8_get("job.json", {"$filter": f"generated_job_id eq '{b['job_no']}'"})
-                if not found:
-                    continue
-                b["job_uuid"] = found[0]["uuid"]
-            now = is_cancelled(sm8_job(b["job_uuid"]))
-        except requests.HTTPError as e:
-            if e.response is not None and e.response.status_code == 404:
-                now = True  # job deleted
-            else:
-                raise
+        b["job_uuid"] = j["uuid"]
+        now = is_cancelled(j)
         if now != b.get("cancelled", False):
             b["cancelled"] = now
             changed += 1
+    state["cancel_synced"] = True
     return changed
 
 
