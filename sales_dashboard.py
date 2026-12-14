@@ -7,7 +7,6 @@ Fills the "Sales Dashboard" tab of the WKT Demand Database with:
     BOOKING LOG: every booking, Booked or Cancelled
     OUTBOUND CLOSER BONUS: monthly net revenue vs BONUS_TIERS, outbound reps only
     RECORDS: best month ever by net revenue, outbound and inbound separate
-    UPSELL LOG
 
 Data sources
   - ServiceM8  -> bookings + revenue
@@ -104,12 +103,6 @@ TOTAL_IS_EX_GST = False
 
 # Bookings made in the last N days are re-checked every run for cancellations
 CANCEL_CHECK_DAYS = 30
-
-# Upsell notes: a ServiceM8 job note that STARTS with "UPSELL", e.g.
-#   UPSELL: rodents $199
-#   upsell - combo instead of pest only $230
-# The first $ amount in the note is the upsell value.
-UPSELL_PREFIX = "upsell"
 
 # How many past days of dials to refresh each run
 DIAL_DAYS_TO_REFRESH = 3
@@ -316,40 +309,6 @@ def check_cancellations(state):
     return changed
 
 
-def collect_upsells(state):
-    """Find new job notes starting with UPSELL written by a tracked rep."""
-    state.setdefault("upsells", [])
-    seen = set(state.setdefault("seen_notes", []))
-    since = (datetime.strptime(state["last_run"], "%Y-%m-%d %H:%M:%S")
-             - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
-    rep_by_uuid = {v["sm8_uuid"]: k for k, v in REPS.items()}
-    added = 0
-    for n in sm8_get("note.json", {"$filter": f"edit_date gt '{since}'"}):
-        text = (n.get("note") or "").strip()
-        if (n["uuid"] in seen or str(n.get("active", "1")) != "1"
-                or not text.lower().startswith(UPSELL_PREFIX)
-                or (n.get("related_object") or "").lower() != "job"):
-            continue
-        rep = rep_by_uuid.get(n.get("edit_by_staff_uuid") or "")
-        if rep is None:
-            continue
-        seen.add(n["uuid"])
-        m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", text)
-        amount = float(m.group(1).replace(",", "")) if m else 0.0
-        job_no = ""
-        try:
-            job_no = sm8_job(n["related_object_uuid"]).get("generated_job_id", "")
-        except requests.HTTPError:
-            pass
-        when = n.get("create_date") or n.get("edit_date") or ""
-        what = re.sub(r"^\s*upsell\s*[:\-]?\s*", "", text, flags=re.I)[:120]
-        state["upsells"].append({"date": when[:10], "rep": rep, "job_no": job_no,
-                                 "what": what, "amount": amount})
-        added += 1
-    state["seen_notes"] = sorted(seen)
-    return added
-
-
 def collect_dials(state, days=DIAL_DAYS_TO_REFRESH):
     if not REPS:
         return
@@ -385,9 +344,10 @@ def write_sheet(state):
     creds = Credentials.from_service_account_file(
         GOOGLE_SA_FILE, scopes=["https://www.googleapis.com/auth/spreadsheets"])
     sh = gspread.authorize(creds).open_by_key(DASHBOARD_SHEET_ID)
+    ws = sh.worksheet(DASHBOARD_TAB)
 
-    blank = lambda: {"dials": 0, "answered": 0, "bookings": 0, "cancelled": 0,
-                     "revenue": 0.0, "net_revenue": 0.0}
+    # ---- totals per (day, rep) ----
+    blank = lambda: {"dials": 0, "answered": 0, "bookings": 0, "cancelled": 0, "net_revenue": 0.0}
     keys = list(blank())
     rows = defaultdict(blank)
     for d, reps in state["dials"].items():
@@ -398,100 +358,121 @@ def write_sheet(state):
             rows[(d, rep)]["answered"] = n
     for b in state["bookings"]:
         r = rows[(b["date"], b["rep"])]
-        r["bookings"] += 1
-        r["revenue"] += b["revenue"]
         if b.get("cancelled"):
             r["cancelled"] += 1
         else:
+            r["bookings"] += 1
             r["net_revenue"] += b["revenue"]
-
-    head = ["Rep", "Dials", "Answered", "Bookings", "Cancelled", "Net bookings",
-            "Revenue booked", "Net revenue"]
-
-    def line(first, rep, r):
-        net = r["bookings"] - r["cancelled"]
-        return [first, rep, r["dials"], r["answered"], r["bookings"], r["cancelled"], net,
-                round(r["revenue"], 2), round(r["net_revenue"], 2)]
-
-    daily = [["Date"] + head]
-    for (d, rep) in sorted(rows, reverse=True):
-        daily.append(line(d, rep, rows[(d, rep)]))
-
     mo = defaultdict(blank)
     for (d, rep), r in rows.items():
-        m = mo[(d[:7], rep)]
         for k in keys:
-            m[k] += r[k]
-    monthly = [["Month"] + head]
-    for (m, rep) in sorted(mo, reverse=True):
-        monthly.append(line(m, rep, mo[(m, rep)]))
+            mo[(d[:7], rep)][k] += r[k]
 
-    log = [["Date booked", "Time", "Rep", "Job #", "Booked for", "Revenue", "Status"]]
+    head = ["Rep", "Dials", "Answered", "Bookings", "Cancelled", "Revenue"]
+    line = lambda first, rep, r: [first, rep, r["dials"], r["answered"], r["bookings"],
+                                  r["cancelled"], round(r["net_revenue"], 2)]
+
+    # ---- tables: (title, rows, column formats) ----
+    log = [["Booked", "Time", "Rep", "Job #", "Booked for", "Revenue", "Status"]]
     for b in sorted(state["bookings"], key=lambda b: (b["date"], b["time"]), reverse=True):
         log.append([b["date"], b["time"], b["rep"], b["job_no"], b["booked_for"], b["revenue"],
                     "Cancelled" if b.get("cancelled") else "Booked"])
 
-    # Outbound closer bonus, per month, on net revenue
+    daily = [["Date"] + head]
+    for (d, rep) in sorted(rows, reverse=True):
+        r = rows[(d, rep)]
+        if any(r[k] for k in keys):              # skip empty days (weekends, leave)
+            daily.append(line(d, rep, r))
+
+    monthly = [["Month"] + head]
+    for (m, rep) in sorted(mo, reverse=True):
+        monthly.append(line(m + "-01", rep, mo[(m, rep)]))
+
     this_month = datetime.now(BRISBANE).strftime("%Y-%m")
+    rec = [["", "Rep", "Month", "Revenue", "This month"]]
+    for role in ("outbound", "inbound"):
+        team = [r for r, c in REPS.items() if c.get("role") == role]
+        cands = [(mo[k]["net_revenue"], k[0], k[1]) for k in mo if k[1] in team]
+        if cands:
+            best, m, rep = max(cands)
+            so_far = sum(mo[(this_month, r)]["net_revenue"] for r in team if (this_month, r) in mo)
+            rec.append([role.title(), rep, m + "-01", round(best, 2), round(so_far, 2)])
+
     outbound = [r for r, c in REPS.items() if c.get("role") == "outbound"]
-    kpi = [["Month", "Rep", "Net revenue", "Bonus", "Next target", "Still to book"]]
+    kpi = [["Month", "Rep", "Revenue", "Bonus", "Next target", "To go"]]
     for (m, rep) in sorted(mo, reverse=True):
         if rep not in outbound:
             continue
         net = round(mo[(m, rep)]["net_revenue"], 2)
         t, b = next_tier(net)
         live = m == this_month and t is not None
-        kpi.append([m, rep, net, bonus_for(net),
-                    f"${t:,} for ${b:,}" if live else "", round(t - net, 2) if live else ""])
-    kpi += [[""], ["Booked in month", "Bonus"]] + [[f"${t:,}+", b] for t, b in BONUS_TIERS]
+        kpi.append([m + "-01", rep, net, bonus_for(net), t if live else "",
+                    round(t - net, 2) if live else ""])
+    kpi += [[""], ["Book in a month", "Bonus"]] + [[f"${t:,}+", f"${b:,}"] for t, b in BONUS_TIERS]
 
-    # Records: best month ever by net revenue, outbound and inbound kept separate
-    rec = [["Type", "Rep", "Month", "Net revenue", "This month so far"]]
-    for role in ("outbound", "inbound"):
-        team = [r for r, c in REPS.items() if c.get("role") == role]
-        cands = [(mo[k]["net_revenue"], k[0], k[1]) for k in mo if k[1] in team]
-        if not cands:
-            continue
-        best, m, rep = max(cands)
-        so_far = sum(mo[(this_month, r)]["net_revenue"] for r in team if (this_month, r) in mo)
-        rec.append([role.title(), rep, m, round(best, 2), round(so_far, 2)])
+    DATE, TIME, MONTH, MONEY, COUNT, WHEN = "date", "time", "month", "money", "count", "when"
+    tables = [
+        ("Booking log", log, [DATE, TIME, None, None, WHEN, MONEY, None]),
+        ("Daily", daily, [DATE, None, COUNT, COUNT, COUNT, COUNT, MONEY]),
+        ("Monthly", monthly, [MONTH, None, COUNT, COUNT, COUNT, COUNT, MONEY]),
+        ("Records (best month)", rec, [None, None, MONTH, MONEY, MONEY]),
+        ("Outbound closer bonus", kpi, [MONTH, None, MONEY, MONEY, MONEY, MONEY]),
+    ]
+    PATTERNS = {DATE: ("DATE", "ddd d mmm"), TIME: ("TIME", "h:mm am/pm"),
+                MONTH: ("DATE", "mmm yyyy"), WHEN: ("DATE_TIME", "ddd d mmm, h:mm am/pm"),
+                MONEY: ("CURRENCY", "$#,##0"), COUNT: ("NUMBER", "#,##0")}
 
-    ups = [["Date", "Rep", "Job #", "What", "Amount"]]
-    for u in sorted(state.get("upsells", []), key=lambda u: u["date"], reverse=True):
-        ups.append([u["date"], u["rep"], u["job_no"], u["what"], u["amount"]])
+    width = sum(len(t[1][0]) + 1 for t in tables)
+    height = max(len(t[1]) for t in tables) + 3
+    if ws.col_count < width:
+        ws.resize(cols=width)
+    if ws.row_count < height:
+        ws.resize(rows=height)
+    sid = ws.id
+    grid = lambda r0, r1, c0, c1: {"sheetId": sid, "startRowIndex": r0, "endRowIndex": r1,
+                                   "startColumnIndex": c0, "endColumnIndex": c1}
 
-    # layout: tables side by side, one blank column between each
-    tables = [("DAILY", daily), ("MONTHLY", monthly), ("BOOKING LOG", log),
-              ("OUTBOUND CLOSER BONUS", kpi), ("RECORDS (best month ever)", rec),
-              ("UPSELL LOG", ups)]
-    ws = sh.worksheet(DASHBOARD_TAB)
-    total_cols = sum(max(len(x) for x in t) + 1 for _, t in tables)
-    if ws.col_count < total_cols:
-        ws.resize(cols=total_cols)
-    last = gspread.utils.rowcol_to_a1(1, ws.col_count)[:-1]
-    ws.batch_clear([f"A2:{last}"])
-    updated = datetime.now(BRISBANE).strftime("%d %b %Y %I:%M %p")
+    ws.batch_clear([f"A1:{gspread.utils.rowcol_to_a1(1, ws.col_count)[:-1]}"])
+    reqs = [  # wipe old formatting, hide gridlines, freeze the headings
+        {"repeatCell": {"range": grid(0, ws.row_count, 0, ws.col_count), "cell": {},
+                        "fields": "userEnteredFormat"}},
+        {"updateSheetProperties": {"properties": {"sheetId": sid, "gridProperties": {
+            "hideGridlines": True, "frozenRowCount": 3}},
+            "fields": "gridProperties.hideGridlines,gridProperties.frozenRowCount"}},
+        {"repeatCell": {"range": grid(0, 1, 0, 1), "cell": {"userEnteredFormat": {
+            "textFormat": {"fontSize": 9, "foregroundColor": {"red": .45, "green": .45, "blue": .45}}}},
+            "fields": "userEnteredFormat.textFormat"}},
+    ]
+    updated = datetime.now(BRISBANE).strftime("%a %d %b, %I:%M %p")
     updates = [{"range": "A1", "values": [[
-        f"SALES DASHBOARD (filled in automatically every hour, do not edit). Last updated: {updated}. "
-        f"Answered = connected calls of {ANSWERED_MIN_SECONDS}s+."]]}]
-    # number formats per table: (offset from table's first column, format)
-    COUNT = {"type": "NUMBER", "pattern": "#,##0"}
-    MONEY = {"type": "CURRENCY", "pattern": "$#,##0.00"}
-    fmts = {"DAILY": [(2, 6, COUNT), (7, 8, MONEY)], "MONTHLY": [(2, 6, COUNT), (7, 8, MONEY)],
-            "BOOKING LOG": [(5, 5, MONEY)], "OUTBOUND CLOSER BONUS": [(2, 3, MONEY), (5, 5, MONEY)],
-            "RECORDS (best month ever)": [(3, 4, MONEY)], "UPSELL LOG": [(4, 4, MONEY)]}
-    col, formats = 1, []
-    for title, data in tables:
-        a1 = gspread.utils.rowcol_to_a1(2, col)
-        updates.append({"range": a1, "values": [[title]] + data})
-        for lo, hi, f in (fmts.get(title, []) if len(data) > 1 else []):
-            rng = (gspread.utils.rowcol_to_a1(4, col + lo) + ":"
-                   + gspread.utils.rowcol_to_a1(len(data) + 2, col + hi))
-            formats.append({"range": rng, "format": {"numberFormat": f}})
-        col += max(len(x) for x in data) + 1
+        f"Updated automatically every hour ({updated}). Don't edit this tab. "
+        f"Bookings and revenue are after cancellations."]]}]
+    col = 0
+    for title, data, fmts in tables:
+        n = len(data[0])
+        updates.append({"range": gspread.utils.rowcol_to_a1(2, col + 1), "values": [[title]] + data})
+        reqs.append({"repeatCell": {"range": grid(1, 2, col, col + 1), "cell": {"userEnteredFormat": {
+            "textFormat": {"bold": True, "fontSize": 12}}}, "fields": "userEnteredFormat.textFormat"}})
+        reqs.append({"repeatCell": {"range": grid(2, 3, col, col + n), "cell": {"userEnteredFormat": {
+            "textFormat": {"bold": True},
+            "borders": {"bottom": {"style": "SOLID", "color": {"red": .2, "green": .2, "blue": .2}}}}},
+            "fields": "userEnteredFormat.textFormat,userEnteredFormat.borders"}})
+        for i, f in enumerate(fmts):
+            if f and len(data) > 1:
+                t, pat = PATTERNS[f]
+                reqs.append({"repeatCell": {"range": grid(3, len(data) + 2, col + i, col + i + 1),
+                             "cell": {"userEnteredFormat": {"numberFormat": {"type": t, "pattern": pat},
+                                                            "horizontalAlignment": "LEFT"}},
+                             "fields": "userEnteredFormat.numberFormat,userEnteredFormat.horizontalAlignment"}})
+        reqs.append({"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS",
+                     "startIndex": col, "endIndex": col + n}, "properties": {"pixelSize": 105},
+                     "fields": "pixelSize"}})
+        reqs.append({"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS",
+                     "startIndex": col + n, "endIndex": col + n + 1}, "properties": {"pixelSize": 30},
+                     "fields": "pixelSize"}})
+        col += n + 1
+    sh.batch_update({"requests": reqs})
     ws.batch_update(updates, value_input_option="USER_ENTERED")
-    formats.append({"range": "A2:ZZ3", "format": {"textFormat": {"bold": True}}})
-    ws.batch_format(formats)
 
 
 def check_job(job_no):
@@ -533,12 +514,11 @@ def main():
     run_started = datetime.now(BRISBANE).strftime("%Y-%m-%d %H:%M:%S")
     added = collect_new_bookings(state, sm8_staff_names())
     cancelled = check_cancellations(state)
-    upsells = collect_upsells(state)
     collect_dials(state)
     state["last_run"] = run_started
     save_state(state)
     write_sheet(state)
-    print(f"Done. {added} new booking(s), {cancelled} status change(s), {upsells} new upsell(s).")
+    print(f"Done. {added} new booking(s), {cancelled} status change(s).")
 
 
 if __name__ == "__main__":
